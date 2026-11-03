@@ -6,12 +6,12 @@ A minimal band above the Claude Code prompt:
 📁 ~/project │ ctx ▰▰▱▱▱▱▱▱▱▱ 220k/1M │ ⏱ ▰▰▰▰▰▰▰▰▱▱ 52:10  read 200k · write 1.2k · new 2
 ```
 
-- **📁** the session's directory (blue)
-- **ctx** context window used against the model's window, with a bar (purple, red above 80%)
+- **📁** the session's directory (Claude orange)
+- **ctx** context window used against the model's window, with a bar (lavender, red above 80%)
 - **⏱** countdown to the prompt-cache expiry since the last main-thread request: green, yellow under 15 min, red under 5 min
 - **read / write / new** the last request's tokens read from the cache, written to it, and sent uncached
 
-Colors follow the Claude Code theme, so it works in light and dark themes.
+Colors follow the Claude Code theme; labels and units are a light grey (`LABEL` in `hooks/register.tsx`) tuned for dark themes.
 
 ## Install
 

@@ -8,6 +8,8 @@ const TTL_MS: Record<Ttl, number> = { '5m': 5 * 60_000, '1h': 60 * 60_000 }
 const SLACK_MS = 10_000
 const HOME = /^\/home\/[^/]+/
 const BAR = 10
+// Light grey for labels and units: readable on a dark background, quieter than the values
+const LABEL = '#b4b4b4'
 
 // When the main thread last sent a request (each one reads and refreshes the cache)
 const lastRequestAt = atom({ plugin: 'statusbar', key: 'lastRequestAt' } as const, null)
@@ -166,28 +168,28 @@ export const register: Register = on => {
     const left = sentAt === null ? null : Math.max(0, sentAt + lifetime - t)
     // yellow under a quarter of the lifetime, red under a twelfth (15 and 5 minutes of 1h)
     const cacheColor =
-      left === null ? 'subtle' : left < lifetime / 12 ? 'error' : left < lifetime / 4 ? 'warning' : 'success'
-    const sep = <Text color="subtle"> │ </Text>
+      left === null ? 'inactive' : left < lifetime / 12 ? 'error' : left < lifetime / 4 ? 'warning' : 'success'
+    const sep = <Text color="inactive"> │ </Text>
 
     return (
       <Box>
-        <Text color="suggestion" wrap="truncate-start">📁 {cwd.replace(HOME, '~')}</Text>
+        <Text color="claude" wrap="truncate-start">📁 {cwd.replace(HOME, '~')}</Text>
         {sep}
-        <Text color={(percent ?? 0) > 80 ? 'error' : 'merged'}>
+        <Text color={(percent ?? 0) > 80 ? 'error' : 'permission'}>
           ctx {bar((percent ?? 0) / 100)} {used === undefined ? '—' : tokens(used)}
-          <Text color="subtle">/{tokens(window)}</Text>
+          <Text color={LABEL}>/{tokens(window)}</Text>
         </Text>
         {sep}
         <Text color={cacheColor}>
           ⏱ {left === null ? `${bar(0)} —` : left === 0 ? `${bar(0)} expired` : `${bar(left / lifetime)} ${mmss(left)}`}
-          <Text color="subtle"> {ttl}</Text>
+          <Text color={LABEL}> {ttl}</Text>
         </Text>
         {cache !== null && (
           <Text>
             {'  '}
-            <Text color="subtle">read </Text>{tokens(cache.read)}
-            <Text color="subtle"> · write </Text>{tokens(cache.write)}
-            <Text color="subtle"> · new </Text>{tokens(cache.fresh)}
+            <Text color={LABEL}>read </Text>{tokens(cache.read)}
+            <Text color={LABEL}> · write </Text>{tokens(cache.write)}
+            <Text color={LABEL}> · new </Text>{tokens(cache.fresh)}
           </Text>
         )}
       </Box>
