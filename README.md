@@ -33,4 +33,14 @@ In the desktop app: click + next to the prompt box, then Plugins, Add marketplac
 
 ## Cache TTL
 
-The countdown assumes a 1-hour cache TTL (Claude subscriptions). On an API key or cloud provider the TTL is usually 5 minutes: change `CACHE_TTL_MS` at the top of `hooks/register.tsx` to `5 * 60_000`.
+The countdown's lifetime (shown as `1h` or `5m` beside it) is detected in the order Claude Code itself uses:
+
+1. `FORCE_PROMPT_CACHING_5M` → 5m
+2. `CLAUDE_CODE_PROMPT_CACHE_TTL=5m|1h`
+3. the `promptCacheTtl` setting (project local, project, then user `settings.json`)
+4. `ENABLE_PROMPT_CACHING_1H` → 1h (how an API key gets the 1-hour cache)
+5. the account: 1h on a Claude subscription within its plan usage, 5m on usage credits, an API key or a cloud provider
+
+It then corrects itself from request timing: a cache hit more than 5 minutes after the previous request proves 1h, and a miss between 5 minutes and an hour later (same model, prompt not shrunk) means 5m. The account is checked again after each response, so a subscription that runs into usage credits switches to 5m. Environment variables are read when the session starts.
+
+The countdown turns yellow under a quarter of the lifetime and red under a twelfth (15 and 5 minutes of 1h).

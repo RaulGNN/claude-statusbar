@@ -1,10 +1,11 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
-import type { CacheUsage } from '../types'
+import type { CacheTtl, CacheUsage, Ttl } from '../types'
 
-// Prompt-cache TTL of this account's requests (1h; use 5 * 60_000 for 5m)
-const CACHE_TTL_MS = 60 * 60_000
+const TTL_MS: Record<Ttl, number> = { '5m': 5 * 60_000, '1h': 60 * 60_000 }
+// Requests are timed from their start: slack keeps a hit just inside 5 minutes from proving 1 hour
+const SLACK_MS = 10_000
 const HOME = /^\/home\/[^/]+/
 const BAR = 10
 
@@ -12,6 +13,8 @@ const BAR = 10
 const lastRequestAt = atom({ plugin: 'statusbar', key: 'lastRequestAt' } as const, null)
 // What the main thread's last response read from, wrote to and sent past the cache
 const cacheUsage = atom({ plugin: 'statusbar', key: 'cacheUsage' } as const, null)
+// The cache lifetime and what it was decided from
+const cacheTtl = atom({ plugin: 'statusbar', key: 'cacheTtl' } as const, { ttl: '5m', source: 'default' })
 // Ticks every second so the countdown redraws
 const now = atom({ plugin: 'statusbar', key: 'now' } as const, 0)
 
@@ -32,6 +35,81 @@ function tokens(n: number) {
   return `${+(n / 1_000_000).toFixed(1)}M`
 }
 
+type Sample = { at: number; model: string; read: number; write: number; fresh: number }
+type Config = { force5m?: string; ttlVar?: string; enable1h?: string; setting?: Ttl }
+
+const asTtl = (v: unknown): Ttl | undefined => (v === '5m' || v === '1h' ? v : undefined)
+const isOn = (v: string | undefined) => v === '1' || v?.toLowerCase() === 'true'
+
+// What Claude Code reads to pick the TTL: the environment and the promptCacheTtl setting
+async function readConfig($: EngineInterface): Promise<Config> {
+  const none = () => undefined
+  const [force5m, ttlVar, enable1h, home, cwd] = await Promise.all([
+    $.env.get('FORCE_PROMPT_CACHING_5M').catch(none),
+    $.env.get('CLAUDE_CODE_PROMPT_CACHE_TTL').catch(none),
+    $.env.get('ENABLE_PROMPT_CACHING_1H').catch(none),
+    $.env.get('HOME').catch(none),
+    $.session.cwd().catch(none),
+  ])
+  // local over project over user, as Claude Code merges them
+  const files = [cwd && `${cwd}/.claude/settings.local.json`, cwd && `${cwd}/.claude/settings.json`, home && `${home}/.claude/settings.json`]
+  for (const file of files) {
+    if (!file) continue
+    try {
+      const setting = asTtl(JSON.parse(await $.fs.read(file)).promptCacheTtl)
+      if (setting) return { force5m, ttlVar, enable1h, setting }
+    } catch {
+      // missing or unreadable: the next file
+    }
+  }
+  return { force5m, ttlVar, enable1h }
+}
+
+// Claude Code's order: FORCE_PROMPT_CACHING_5M, CLAUDE_CODE_PROMPT_CACHE_TTL, the promptCacheTtl
+// setting, ENABLE_PROMPT_CACHING_1H, then the account: 1h on a subscription within its plan usage,
+// 5m on usage credits, an API key or a cloud provider
+function decideTtl(config: Config, limits: readonly SessionRateLimit[]): CacheTtl {
+  if (isOn(config.force5m)) return { ttl: '5m', source: 'FORCE_PROMPT_CACHING_5M' }
+  const fromVar = asTtl(config.ttlVar)
+  if (fromVar) return { ttl: fromVar, source: 'CLAUDE_CODE_PROMPT_CACHE_TTL' }
+  if (config.setting) return { ttl: config.setting, source: 'promptCacheTtl setting' }
+  if (isOn(config.enable1h)) return { ttl: '1h', source: 'ENABLE_PROMPT_CACHING_1H' }
+  const plan = limits.filter(w => w.kind === 'five_hour' || w.kind === 'seven_day')
+  if (plan.length === 0) return { ttl: '5m', source: 'API key or cloud provider' }
+  if (plan.some(w => w.percentUsed >= 100)) return { ttl: '5m', source: 'usage credits' }
+  return { ttl: '1h', source: 'subscription' }
+}
+
+// What request timing proves: a hit more than 5 minutes after the previous request means 1h;
+// a miss 5 minutes to an hour later on the same model and a prompt that did not shrink means 5m
+function observeTtl(prev: Sample | undefined, cur: Sample, known: Ttl | undefined): Ttl | undefined {
+  if (!prev || prev.read + prev.write === 0 || cur.model !== prev.model) return known
+  const gap = cur.at - prev.at
+  const before = prev.read + prev.write + prev.fresh
+  if (gap <= TTL_MS['5m'] + SLACK_MS) return known
+  if (cur.read >= before * 0.5) return '1h'
+  // a miss after a proven 1h is more likely a changed prefix than a lapse
+  if (known === '1h') return known
+  const lapsed = cur.write > 0 && cur.read + cur.write + cur.fresh >= before * 0.7 && gap < TTL_MS['1h'] + SLACK_MS
+  return lapsed ? '5m' : known
+}
+
+let config: Config = {}
+// The main thread's last response, and the lifetime request timing has proven
+let prev: Sample | undefined
+let observed: Ttl | undefined
+
+async function refreshTtl($: EngineInterface) {
+  const usage = await $.session.usage().catch(() => undefined)
+  const decided = decideTtl(config, usage?.rateLimits ?? [])
+  // no rate-limit windows before the first response says nothing about the account yet
+  if (decided.source === 'API key or cloud provider' && prev === undefined) return
+  const ttl: CacheTtl = observed
+    ? { ttl: observed, source: `request timing; ${decided.source} said ${decided.ttl}` }
+    : decided
+  await update($, cacheTtl, () => ttl)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -40,6 +118,8 @@ export const register: Register = on => {
     const t0 = await $.clock.now()
     await update($, now, () => t0)
     $.clock.every(1000, () => void $.clock.now().then(t => update($, now, () => t)))
+    config = await readConfig($)
+    await refreshTtl($)
     return started
   })
 
@@ -51,12 +131,19 @@ export const register: Register = on => {
     const result = yield* next(e)
     const u = result.usage
     if (u !== null) {
-      const seen: CacheUsage = {
+      const cur: Sample = {
+        at: t,
+        model: u.model || e.model,
         read: u.cache_read_input_tokens,
         write: u.cache_creation_input_tokens,
         fresh: u.input_tokens,
       }
+      observed = observeTtl(prev, cur, observed)
+      prev = cur
+      const seen: CacheUsage = { read: cur.read, write: cur.write, fresh: cur.fresh }
       await update($, cacheUsage, () => seen)
+      // the account can change mid-session: a subscription past its plan usage moves to usage credits
+      await refreshTtl($)
     }
     return result
   })
@@ -64,19 +151,22 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
 
-    const [cwd, usage, sentAt, cache, t] = await Promise.all([
+    const [cwd, usage, sentAt, cache, { ttl }, t] = await Promise.all([
       $.session.cwd(),
       $.session.usage(),
       read($, lastRequestAt),
       read($, cacheUsage),
+      read($, cacheTtl),
       read($, now),
     ])
+    const lifetime = TTL_MS[ttl]
     const { Box, Text } = $.ui.resolve(e)
 
     const { tokens: used, window, percent } = usage.context
-    const left = sentAt === null ? null : Math.max(0, sentAt + CACHE_TTL_MS - t)
+    const left = sentAt === null ? null : Math.max(0, sentAt + lifetime - t)
+    // yellow under a quarter of the lifetime, red under a twelfth (15 and 5 minutes of 1h)
     const cacheColor =
-      left === null ? 'subtle' : left < 5 * 60_000 ? 'error' : left < 15 * 60_000 ? 'warning' : 'success'
+      left === null ? 'subtle' : left < lifetime / 12 ? 'error' : left < lifetime / 4 ? 'warning' : 'success'
     const sep = <Text color="subtle"> │ </Text>
 
     return (
@@ -89,7 +179,8 @@ export const register: Register = on => {
         </Text>
         {sep}
         <Text color={cacheColor}>
-          ⏱ {left === null ? `${bar(0)} —` : left === 0 ? `${bar(0)} expired` : `${bar(left / CACHE_TTL_MS)} ${mmss(left)}`}
+          ⏱ {left === null ? `${bar(0)} —` : left === 0 ? `${bar(0)} expired` : `${bar(left / lifetime)} ${mmss(left)}`}
+          <Text color="subtle"> {ttl}</Text>
         </Text>
         {cache !== null && (
           <Text>
