@@ -20,9 +20,9 @@ const cacheTtl = atom({ plugin: 'statusbar', key: 'cacheTtl' } as const, { ttl: 
 // Ticks every second so the countdown redraws
 const now = atom({ plugin: 'statusbar', key: 'now' } as const, 0)
 
-function bar(fraction: number) {
-  const filled = Math.round(Math.min(1, Math.max(0, fraction)) * BAR)
-  return '▰'.repeat(filled) + '▱'.repeat(BAR - filled)
+function bar(fraction: number, cells = BAR) {
+  const filled = Math.round(Math.min(1, Math.max(0, fraction)) * cells)
+  return '▰'.repeat(filled) + '▱'.repeat(cells - filled)
 }
 
 function mmss(ms: number) {
@@ -35,6 +35,22 @@ function tokens(n: number) {
   if (n < 1000) return String(n)
   if (n < 1_000_000) return `${+(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`
   return `${+(n / 1_000_000).toFixed(1)}M`
+}
+
+const LIMIT_LABEL: Record<string, string> = { five_hour: '5h', seven_day: '7d' }
+// shorter than the context and cache bars, so two limits fit beside them
+const LIMIT_BAR = 5
+
+// green below half the window, yellow from 50%, red from 80%
+function limitColor(percent: number) {
+  return percent >= 80 ? 'error' : percent >= 50 ? 'warning' : 'success'
+}
+
+// 2h05 under a day, 3d4h past it
+function untilReset(ms: number) {
+  const m = Math.max(0, Math.round(ms / 60_000))
+  if (m < 24 * 60) return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}`
+  return `${Math.floor(m / 1440)}d${Math.floor((m % 1440) / 60)}h`
 }
 
 type Sample = { at: number; model: string; read: number; write: number; fresh: number }
@@ -54,7 +70,11 @@ async function readConfig($: EngineInterface): Promise<Config> {
     $.session.cwd().catch(none),
   ])
   // local over project over user, as Claude Code merges them
-  const files = [cwd && `${cwd}/.claude/settings.local.json`, cwd && `${cwd}/.claude/settings.json`, home && `${home}/.claude/settings.json`]
+  const files = [
+    cwd && `${cwd}/.claude/settings.local.json`,
+    cwd && `${cwd}/.claude/settings.json`,
+    home && `${home}/.claude/settings.json`,
+  ]
   for (const file of files) {
     if (!file) continue
     try {
@@ -170,27 +190,53 @@ export const register: Register = on => {
     const cacheColor =
       left === null ? 'inactive' : left < lifetime / 12 ? 'error' : left < lifetime / 4 ? 'warning' : 'success'
     const sep = <Text color="inactive"> │ </Text>
+    // the subscription's plan windows; empty on an API key or a cloud provider
+    const limits = usage.rateLimits.filter(w => w.kind in LIMIT_LABEL)
 
     return (
-      <Box>
-        <Text color="claude" wrap="truncate-start">📁 {cwd.replace(HOME, '~')}</Text>
-        {sep}
-        <Text color={(percent ?? 0) > 80 ? 'error' : 'permission'}>
-          ctx {bar((percent ?? 0) / 100)} {used === undefined ? '—' : tokens(used)}
-          <Text color={LABEL}>/{tokens(window)}</Text>
-        </Text>
-        {sep}
-        <Text color={cacheColor}>
-          ⏱ {left === null ? `${bar(0)} —` : left === 0 ? `${bar(0)} expired` : `${bar(left / lifetime)} ${mmss(left)}`}
-          <Text color={LABEL}> {ttl}</Text>
-        </Text>
-        {cache !== null && (
-          <Text>
-            {'  '}
-            <Text color={LABEL}>read </Text>{tokens(cache.read)}
-            <Text color={LABEL}> · write </Text>{tokens(cache.write)}
-            <Text color={LABEL}> · new </Text>{tokens(cache.fresh)}
+      <Box justifyContent="space-between">
+        <Box flexShrink={1}>
+          <Text color="claude" wrap="truncate-start">
+            📁 {cwd.replace(HOME, '~')}
           </Text>
+          {sep}
+          <Text color={(percent ?? 0) > 80 ? 'error' : 'permission'}>
+            ctx {bar((percent ?? 0) / 100)} {used === undefined ? '—' : tokens(used)}
+            <Text color={LABEL}>/{tokens(window)}</Text>
+          </Text>
+          {sep}
+          <Text color={cacheColor}>
+            ⏱{' '}
+            {left === null ? `${bar(0)} —` : left === 0 ? `${bar(0)} expired` : `${bar(left / lifetime)} ${mmss(left)}`}
+            <Text color={LABEL}> {ttl}</Text>
+          </Text>
+          {cache !== null && (
+            <Text>
+              {'  '}
+              <Text color={LABEL}>read </Text>
+              {tokens(cache.read)}
+              <Text color={LABEL}> · write </Text>
+              {tokens(cache.write)}
+              <Text color={LABEL}> · new </Text>
+              {tokens(cache.fresh)}
+            </Text>
+          )}
+        </Box>
+        {limits.length > 0 && (
+          // one row per window, flush right; padded so the columns line up
+          <Box flexDirection="column" alignItems="flex-end" flexShrink={0} marginLeft={2}>
+            {limits.map(w => (
+              <Text key={w.kind}>
+                <Text color={LABEL}>{LIMIT_LABEL[w.kind] ?? w.kind} </Text>
+                <Text color={limitColor(w.percentUsed)}>
+                  {bar(w.percentUsed / 100, LIMIT_BAR)} {`${Math.round(w.percentUsed)}%`.padStart(4)}
+                </Text>
+                {w.resetsAt !== undefined && (
+                  <Text color={LABEL}> reset {untilReset(Date.parse(w.resetsAt) - t).padStart(5)}</Text>
+                )}
+              </Text>
+            ))}
+          </Box>
         )}
       </Box>
     )

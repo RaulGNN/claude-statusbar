@@ -3,13 +3,15 @@
 A minimal band above the Claude Code prompt:
 
 ```
-📁 ~/project │ ctx ▰▰▱▱▱▱▱▱▱▱ 220k/1M │ ⏱ ▰▰▰▰▰▰▰▰▱▱ 52:10  read 200k · write 1.2k · new 2
+📁 ~/project │ ctx ▰▰▱▱▱▱▱▱▱▱ 220k/1M │ ⏱ ▰▰▰▰▰▰▰▰▱▱ 52:10 1h  read 200k · write 1.2k · new 2    5h ▰▰▱▱▱  34% reset  2h05
+                                                                                          7d ▰▱▱▱▱  12% reset  3d4h
 ```
 
 - **📁** the session's directory (Claude orange)
 - **ctx** context window used against the model's window, with a bar (lavender, red above 80%)
 - **⏱** countdown to the prompt-cache expiry since the last main-thread request: green, yellow under 15 min, red under 5 min
 - **read / write / new** the last request's tokens read from the cache, written to it, and sent uncached
+- **5h / 7d** a Claude subscription's usage limits, flush right one above the other, with the time to each reset: green, yellow from 50%, red from 80% (hidden on an API key or cloud provider)
 
 Colors follow the Claude Code theme; labels and units are a light grey (`LABEL` in `hooks/register.tsx`) tuned for dark themes.
 
