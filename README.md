@@ -3,15 +3,29 @@
 A minimal band above the Claude Code prompt:
 
 ```
-📁 ~/project │ ctx ▰▰▱▱▱▱▱▱▱▱ 220k/1M │ ⏱ ▰▰▰▰▰▰▰▰▱▱ 52:10 1h  read 200k · write 1.2k · new 2    5h ▰▰▱▱▱  34% reset  2h05
-                                                                                          7d ▰▱▱▱▱  12% reset  3d4h
+📁 ~/project(⎇ main*) │ Sonnet 5.5 · medium │ ctx ██░░░░░░░░ 220k/1M · auto 967k │ ⏱  ████████░░ 52:10 1h  read 200k · write 1.2k · new 2    5h ██░░░  34% reset  2h05
+~11 turns to compact │ +120 -34 in 5 files │ ↑2 unpushed                                  7d █░░░░  12% reset  3d4h
 ```
 
-- **📁** the session's directory (Claude orange)
-- **ctx** context window used against the model's window, with a bar (lavender, red above 80%)
+- **📁** the session's directory (Claude orange), its last two folders when deeper
+- **⎇** the git branch, yellow with `*` while anything is uncommitted (hidden outside a repository)
+- **model · effort** the session's model and the last request's effort
+- **ctx** context window used against the model's window, with a bar (lavender; yellow past 75% of the auto-compact threshold, red past 90%; of the window when auto-compact is off)
+- **auto** the token count at which auto-compaction runs, or `off`
 - **⏱** countdown to the prompt-cache expiry since the last main-thread request: green, yellow under 15 min, red under 5 min
 - **read / write / new** the last request's tokens read from the cache, written to it, and sent uncached
 - **5h / 7d** a Claude subscription's usage limits, flush right one above the other, with the time to each reset: green, yellow from 50%, red from 80% (hidden on an API key or cloud provider)
+
+The second row shows only what applies:
+
+- **turns to compact** an estimate from the context's growth over the last turns (needs three; yellow from 8, red from 3)
+- **5h limit out in** shown when the window's average pace would spend the 5-hour limit before it resets
+- **+/- in files** uncommitted lines and files (untracked files count as files, not as lines)
+- **↑ unpushed / ↓ behind** commits against the upstream branch, as of the last fetch
+
+## /ctx
+
+`/ctx` prints what takes up the context right now, heaviest first: each category, the skill listing by plugin, MCP tools by server (and how many are loaded) and the memory files. The figures are Claude Code's local estimate and send no request.
 
 Colors follow the Claude Code theme; labels and units are a light grey (`LABEL` in `hooks/register.tsx`) tuned for dark themes.
 

@@ -1,7 +1,12 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
+import type {
+  EngineInterface,
+  Register,
+  SessionContextBreakdown,
+  SessionRateLimit,
+} from 'claude-code'
 
-import type { CacheTtl, CacheUsage, Ttl } from '../types'
+import type { AutoCompact, CacheTtl, CacheUsage, Git, Ttl } from '../types'
 
 const TTL_MS: Record<Ttl, number> = { '5m': 5 * 60_000, '1h': 60 * 60_000 }
 // Requests are timed from their start: slack keeps a hit just inside 5 minutes from proving 1 hour
@@ -17,12 +22,22 @@ const lastRequestAt = atom({ plugin: 'statusbar', key: 'lastRequestAt' } as cons
 const cacheUsage = atom({ plugin: 'statusbar', key: 'cacheUsage' } as const, null)
 // The cache lifetime and what it was decided from
 const cacheTtl = atom({ plugin: 'statusbar', key: 'cacheTtl' } as const, { ttl: '5m', source: 'default' })
+// Where auto-compaction runs, as /context has it
+const autoCompact = atom({ plugin: 'statusbar', key: 'autoCompact' } as const, null)
+// The model's name, and the effort of the main thread's last request
+const modelName = atom({ plugin: 'statusbar', key: 'modelName' } as const, null)
+const effort = atom({ plugin: 'statusbar', key: 'effort' } as const, null)
+// The branch and whether anything is uncommitted; null outside a repository
+const git = atom({ plugin: 'statusbar', key: 'git' } as const, null)
+// The context's size at the end of each of the last turns, since the last compaction
+const turnSizes = atom({ plugin: 'statusbar', key: 'turnSizes' } as const, [])
 // Ticks every second so the countdown redraws
 const now = atom({ plugin: 'statusbar', key: 'now' } as const, 0)
 
 function bar(fraction: number, cells = BAR) {
   const filled = Math.round(Math.min(1, Math.max(0, fraction)) * cells)
-  return '▰'.repeat(filled) + '▱'.repeat(cells - filled)
+  // block elements: Ubuntu Mono has no ▰▱, and the fallback glyphs overlap each other
+  return '█'.repeat(filled) + '░'.repeat(cells - filled)
 }
 
 function mmss(ms: number) {
@@ -51,6 +66,105 @@ function untilReset(ms: number) {
   const m = Math.max(0, Math.round(ms / 60_000))
   if (m < 24 * 60) return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}`
   return `${Math.floor(m / 1440)}d${Math.floor((m % 1440) / 60)}h`
+}
+
+// the last two folders of a deep path
+function shortPath(path: string) {
+  const parts = path.replace(HOME, '~').split('/')
+  return parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : parts.join('/')
+}
+
+// past three quarters of where auto-compaction runs (of the window, when it is off), then past nine tenths
+function contextColor(used: number, limit: number) {
+  return used >= limit * 0.9 ? 'error' : used >= limit * 0.75 ? 'warning' : 'permission'
+}
+
+// `git status --porcelain --branch`: the branch line, then one line per changed file;
+// `git diff --shortstat HEAD`: the lines of the tracked ones
+function parseGit(status: string, diff: string): Git {
+  const [head = '', ...changes] = status.trimEnd().split('\n')
+  const branch = head.replace(/^## (No commits yet on )?/, '').split('...')[0] ?? ''
+  const count = (text: string, pattern: RegExp) => Number(pattern.exec(text)?.[1] ?? 0)
+  return {
+    branch: branch === 'HEAD (no branch)' ? 'detached' : branch,
+    isDirty: changes.length > 0,
+    files: changes.length,
+    added: count(diff, /(\d+) insertion/),
+    removed: count(diff, /(\d+) deletion/),
+    ahead: count(head, /\bahead (\d+)/),
+    behind: count(head, /\bbehind (\d+)/),
+  }
+}
+
+// how many more turns fit before auto-compaction, at the average growth of the last ones
+function turnsLeft(sizes: readonly number[], threshold: number) {
+  const first = sizes[0]
+  const last = sizes[sizes.length - 1]
+  if (first === undefined || last === undefined || sizes.length < 3) return null
+  const growth = (last - first) / (sizes.length - 1)
+  return growth > 0 ? Math.max(0, Math.floor((threshold - last) / growth)) : null
+}
+
+// the time until the 5-hour limit is spent at the window's average pace, when that comes before its
+// reset; the first 20 minutes and the first 10% say too little about a pace
+function runsOutIn(limit: SessionRateLimit | undefined, t: number) {
+  if (limit?.resetsAt === undefined || limit.percentUsed < 10 || limit.percentUsed >= 100) return null
+  const toReset = Date.parse(limit.resetsAt) - t
+  const elapsed = 5 * 3_600_000 - toReset
+  if (elapsed < 20 * 60_000) return null
+  const toFull = ((100 - limit.percentUsed) * elapsed) / limit.percentUsed
+  return toFull < toReset ? toFull : null
+}
+
+// the heaviest first, each with what else it says about itself
+function table(rows: { name: string; tokens: number; note: string }[]) {
+  const width = Math.max(...rows.map(row => row.name.length))
+  return [...rows]
+    .sort((a, b) => b.tokens - a.tokens)
+    .map(row => `  ${row.name.padEnd(width)}  ${tokens(row.tokens).padStart(5)}  ${row.note}`)
+}
+
+function groupBy<T>(items: readonly T[], key: (item: T) => string) {
+  const groups = new Map<string, T[]>()
+  for (const item of items) groups.set(key(item), [...(groups.get(key(item)) ?? []), item])
+  return [...groups]
+}
+
+const sum = (items: readonly { tokens: number }[]) => items.reduce((total, item) => total + item.tokens, 0)
+
+// what /ctx prints: the window by category, then skills by plugin, MCP tools by server and memory files
+function contextReport(b: SessionContextBreakdown) {
+  const share = (n: number) => `${Math.round((n / (b.totalTokens || 1)) * 100)}%`.padStart(4)
+  const used = b.categories.filter(c => c.kind === 'used')
+  const lines = [
+    `Context in use: ~${tokens(b.totalTokens)} (local estimate)`,
+    ...table(used.map(c => ({ name: c.name, tokens: c.tokens, note: share(c.tokens) }))),
+  ]
+  const skills = groupBy(b.skills?.skillFrontmatter ?? [], s => s.pluginName ?? s.source)
+  if (skills.length > 0) {
+    lines.push('', 'Skill listing, by plugin or source:')
+    lines.push(
+      ...table(skills.map(([name, list]) => ({ name, tokens: sum(list), note: `${list.length} skills` }))),
+    )
+  }
+  const servers = groupBy(b.mcpTools ?? [], t => t.serverName)
+  if (servers.length > 0) {
+    lines.push('', 'MCP tools in the context, by server:')
+    lines.push(
+      ...table(
+        servers.map(([name, list]) => {
+          const loaded = list.filter(t => t.isLoaded)
+          return { name, tokens: sum(loaded), note: `${loaded.length} of ${list.length} loaded` }
+        }),
+      ),
+    )
+  }
+  const memory = b.memoryFiles ?? []
+  if (memory.length > 0) {
+    lines.push('', 'Memory files:')
+    lines.push(...table(memory.map(m => ({ name: m.path.replace(HOME, '~'), tokens: m.tokens, note: '' }))))
+  }
+  return lines.map(line => line.trimEnd()).join('\n')
 }
 
 type Sample = { at: number; model: string; read: number; write: number; fresh: number }
@@ -132,16 +246,44 @@ async function refreshTtl($: EngineInterface) {
   await update($, cacheTtl, () => ttl)
 }
 
+// 'summary' estimates locally and sends no request; too costly for the once-a-second redraw
+async function refreshAutoCompact($: EngineInterface) {
+  const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
+  const b = usage?.context.breakdown
+  if (!b) return
+  await update($, modelName, () => b.modelLabel ?? b.model ?? null)
+  const seen: AutoCompact = { threshold: b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? null) : null }
+  await update($, autoCompact, () => seen)
+}
+
+async function refreshGit($: EngineInterface) {
+  // --no-optional-locks: a background look must not take the index lock from a git command in progress
+  const run = (...args: string[]) =>
+    $.process.run(['git', '--no-optional-locks', ...args], { timeoutMs: 3000 }).catch(() => undefined)
+  const [status, diff] = await Promise.all([run('status', '--porcelain', '--branch'), run('diff', '--shortstat', 'HEAD')])
+  // a repository with no commit yet has no HEAD to compare with
+  const seen = status?.exitCode === 0 ? parseGit(status.stdout, diff?.exitCode === 0 ? diff.stdout : '') : null
+  await update($, git, () => seen)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     // The band replaces the status line entry of 0.1.0
     $.ui.status(undefined)
+    // a name already taken must not take the band down with it
+    await $.command
+      .register({ name: 'ctx', description: 'What takes up the context: categories, skills, MCP servers' })
+      .catch(() => undefined)
     const t0 = await $.clock.now()
     await update($, now, () => t0)
     $.clock.every(1000, () => void $.clock.now().then(t => update($, now, () => t)))
     config = await readConfig($)
     await refreshTtl($)
+    await refreshAutoCompact($)
+    await refreshGit($)
+    // commits and checkouts made outside the session
+    $.clock.every(10_000, () => void refreshGit($))
     return started
   })
 
@@ -150,6 +292,7 @@ export const register: Register = on => {
 
     const t = await $.clock.now()
     await update($, lastRequestAt, () => t)
+    await update($, effort, () => e.effort ?? null)
     const result = yield* next(e)
     const u = result.usage
     if (u !== null) {
@@ -166,19 +309,44 @@ export const register: Register = on => {
       await update($, cacheUsage, () => seen)
       // the account can change mid-session: a subscription past its plan usage moves to usage credits
       await refreshTtl($)
+      // the model, and with it the threshold, can change mid-session
+      await refreshAutoCompact($)
+      await refreshGit($)
     }
     return result
+  })
+
+  on('command.run', { command: 'ctx' }, async $ => {
+    const breakdown = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+    return { text: breakdown ? contextReport(breakdown) : 'No context breakdown in this session yet.' }
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined) {
+      const size = (await $.session.usage()).context.tokens
+      if (size !== undefined) {
+        // a smaller context was compacted or cleared: the growth starts over
+        await update($, turnSizes, sizes => (size < (sizes.at(-1) ?? 0) ? [size] : [...sizes, size].slice(-6)))
+      }
+    }
+    return done
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
 
-    const [cwd, usage, sentAt, cache, { ttl }, t] = await Promise.all([
+    const [cwd, usage, sentAt, cache, { ttl }, compact, model, level, repo, sizes, t] = await Promise.all([
       $.session.cwd(),
       $.session.usage(),
       read($, lastRequestAt),
       read($, cacheUsage),
       read($, cacheTtl),
+      read($, autoCompact),
+      read($, modelName),
+      read($, effort),
+      read($, git),
+      read($, turnSizes),
       read($, now),
     ])
     const lifetime = TTL_MS[ttl]
@@ -193,33 +361,90 @@ export const register: Register = on => {
     // the subscription's plan windows; empty on an API key or a cloud provider
     const limits = usage.rateLimits.filter(w => w.kind in LIMIT_LABEL)
 
+    // the second row, beside the 7d limit: only what there is something to say about
+    const turns = compact?.threshold ? turnsLeft(sizes, compact.threshold) : null
+    const outIn = runsOutIn(limits.find(w => w.kind === 'five_hour'), t)
+    const notes = [
+      turns !== null && (
+        <Text color={turns <= 3 ? 'error' : turns <= 8 ? 'warning' : LABEL}>
+          ~{turns} {turns === 1 ? 'turn' : 'turns'} to compact
+        </Text>
+      ),
+      outIn !== null && <Text color="warning">5h limit out in ~{untilReset(outIn)}</Text>,
+      !!repo?.files && (
+        <Text>
+          <Text color="success">+{repo.added}</Text> <Text color="error">-{repo.removed}</Text>
+          <Text color={LABEL}>
+            {' '}
+            in {repo.files} {repo.files === 1 ? 'file' : 'files'}
+          </Text>
+        </Text>
+      ),
+      !!repo?.ahead && <Text color="warning">↑{repo.ahead} unpushed</Text>,
+      !!repo?.behind && <Text color="warning">↓{repo.behind} behind</Text>,
+    ].filter(note => note !== false)
+
     return (
       <Box justifyContent="space-between">
-        <Box flexShrink={1}>
-          <Text color="claude" wrap="truncate-start">
-            📁 {cwd.replace(HOME, '~')}
-          </Text>
-          {sep}
-          <Text color={(percent ?? 0) > 80 ? 'error' : 'permission'}>
-            ctx {bar((percent ?? 0) / 100)} {used === undefined ? '—' : tokens(used)}
-            <Text color={LABEL}>/{tokens(window)}</Text>
-          </Text>
-          {sep}
-          <Text color={cacheColor}>
-            ⏱{' '}
-            {left === null ? `${bar(0)} —` : left === 0 ? `${bar(0)} expired` : `${bar(left / lifetime)} ${mmss(left)}`}
-            <Text color={LABEL}> {ttl}</Text>
-          </Text>
-          {cache !== null && (
-            <Text>
-              {'  '}
-              <Text color={LABEL}>read </Text>
-              {tokens(cache.read)}
-              <Text color={LABEL}> · write </Text>
-              {tokens(cache.write)}
-              <Text color={LABEL}> · new </Text>
-              {tokens(cache.fresh)}
+        <Box flexDirection="column" flexShrink={1}>
+          <Box>
+            <Text color="claude" wrap="truncate-start">
+              📁 {shortPath(cwd)}
             </Text>
+            {repo !== null && (
+              <Text color={repo.isDirty ? 'warning' : 'success'} wrap="truncate">
+                <Text color={LABEL}>(⎇ </Text>
+                {repo.branch}
+                {repo.isDirty ? '*' : ''}
+                <Text color={LABEL}>)</Text>
+              </Text>
+            )}
+            {model !== null && (
+              <Box flexShrink={0}>
+                {sep}
+                <Text>
+                  {model}
+                  {level !== null && <Text color={LABEL}> · {level}</Text>}
+                </Text>
+              </Box>
+            )}
+            {sep}
+            <Text color={contextColor(used ?? 0, compact?.threshold ?? window)} wrap="truncate">
+              ctx {bar((percent ?? 0) / 100)} {used === undefined ? '—' : tokens(used)}
+              <Text color={LABEL}>/{tokens(window)}</Text>
+              {compact !== null && (
+                <Text color={LABEL}> · auto {compact.threshold === null ? 'off' : tokens(compact.threshold)}</Text>
+              )}
+            </Text>
+            {sep}
+            <Text color={cacheColor} wrap="truncate">
+              ⏱{'  '}
+              {left === null ? `${bar(0)} —` : left === 0 ? `${bar(0)} expired` : `${bar(left / lifetime)} ${mmss(left)}`}
+              <Text color={LABEL}> {ttl}</Text>
+            </Text>
+            {cache !== null && (
+              <Text wrap="truncate">
+                {'  '}
+                <Text color={LABEL}>read </Text>
+                {tokens(cache.read)}
+                <Text color={LABEL}> · write </Text>
+                {tokens(cache.write)}
+                <Text color={LABEL}> · new </Text>
+                {tokens(cache.fresh)}
+              </Text>
+            )}
+          </Box>
+          {notes.length > 0 && (
+            <Box>
+              <Text wrap="truncate">
+                {notes.map((note, i) => (
+                  <Text key={String(i)}>
+                    {i > 0 && sep}
+                    {note}
+                  </Text>
+                ))}
+              </Text>
+            </Box>
           )}
         </Box>
         {limits.length > 0 && (
