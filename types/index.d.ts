@@ -21,6 +21,7 @@ declare module 'claude-code' {
       effort: string | number | null
       git: Git
       turnSizes: number[]
+      parts: { label: string; tokens: number }[]
     }
   }
 }

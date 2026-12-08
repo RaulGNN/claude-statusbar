@@ -31,6 +31,8 @@ const effort = atom({ plugin: 'statusbar', key: 'effort' } as const, null)
 const git = atom({ plugin: 'statusbar', key: 'git' } as const, null)
 // The context's size at the end of each of the last turns, since the last compaction
 const turnSizes = atom({ plugin: 'statusbar', key: 'turnSizes' } as const, [])
+// The context's main parts, for the second row of a session's first turns
+const parts = atom({ plugin: 'statusbar', key: 'parts' } as const, [])
 // Ticks every second so the countdown redraws
 const now = atom({ plugin: 'statusbar', key: 'now' } as const, 0)
 
@@ -131,6 +133,23 @@ function groupBy<T>(items: readonly T[], key: (item: T) => string) {
 }
 
 const sum = (items: readonly { tokens: number }[]) => items.reduce((total, item) => total + item.tokens, 0)
+
+const PARTS: [label: string, ids: string[]][] = [
+  ['msgs', ['messages']],
+  ['system', ['system_prompt', 'system_tools']],
+  ['skills', ['skills']],
+  ['MCP', ['mcp_tools', 'mcp_instructions']],
+  ['memory', ['memory_files']],
+  ['agents', ['custom_agents']],
+]
+
+// the categories folded into a few labels, the empty ones left out
+function summarize(categories: SessionContextBreakdown['categories']) {
+  return PARTS.map(([label, ids]) => ({
+    label,
+    tokens: sum(categories.filter(c => c.id !== undefined && ids.includes(c.id))),
+  })).filter(part => part.tokens > 0)
+}
 
 // what /ctx prints: the window by category, then skills by plugin, MCP tools by server and memory files
 function contextReport(b: SessionContextBreakdown) {
@@ -251,6 +270,7 @@ async function refreshAutoCompact($: EngineInterface) {
   const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
   const b = usage?.context.breakdown
   if (!b) return
+  await update($, parts, () => summarize(b.categories ?? []))
   await update($, modelName, () => b.modelLabel ?? b.model ?? null)
   const seen: AutoCompact = { threshold: b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? null) : null }
   await update($, autoCompact, () => seen)
@@ -336,7 +356,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
 
-    const [cwd, usage, sentAt, cache, { ttl }, compact, model, level, repo, sizes, t] = await Promise.all([
+    const [cwd, usage, sentAt, cache, { ttl }, compact, model, level, repo, sizes, context, t] = await Promise.all([
       $.session.cwd(),
       $.session.usage(),
       read($, lastRequestAt),
@@ -347,6 +367,7 @@ export const register: Register = on => {
       read($, effort),
       read($, git),
       read($, turnSizes),
+      read($, parts),
       read($, now),
     ])
     const lifetime = TTL_MS[ttl]
@@ -365,6 +386,20 @@ export const register: Register = on => {
     const turns = compact?.threshold ? turnsLeft(sizes, compact.threshold) : null
     const outIn = runsOutIn(limits.find(w => w.kind === 'five_hour'), t)
     const notes = [
+      // until there are turns enough to estimate from
+      sizes.length < 3 && context.length > 0 && (
+        <Text>
+          {context.map((part, i) => (
+            <Text key={part.label}>
+              <Text color={LABEL}>
+                {i > 0 ? ' · ' : ''}
+                {part.label}{' '}
+              </Text>
+              {tokens(part.tokens)}
+            </Text>
+          ))}
+        </Text>
+      ),
       turns !== null && (
         <Text color={turns <= 3 ? 'error' : turns <= 8 ? 'warning' : LABEL}>
           ~{turns} {turns === 1 ? 'turn' : 'turns'} to compact

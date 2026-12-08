@@ -173,3 +173,55 @@ test('/ctx lists what takes up the context, and who inside skills and MCP', asyn
   expect(text).toMatch(/Gmail +700 +1 of 1 loaded/)
   expect(text).toMatch(/Notion +0 +0 of 1 loaded/)
 })
+
+test('the context summary holds the second row until there is a turn estimate', async ($, on) => {
+  let tokens = 100_000
+  const category = (id: string, size: number) => ({ id, name: id, tokens: size, kind: 'used' })
+  on('session.cwd', () => ({ value: '/home/u/p' }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      rateLimits: [],
+      context: {
+        window: 1_000_000,
+        tokens,
+        breakdown: {
+          isAutoCompactEnabled: true,
+          autoCompactThreshold: 367_000,
+          categories: [
+            category('messages', 62_000),
+            category('system_prompt', 3000),
+            category('system_tools', 25_000),
+            category('skills', 9000),
+            category('mcp_tools', 3000),
+            category('mcp_instructions', 1000),
+          ],
+        } as never,
+      },
+    },
+  }))
+  on('env.get', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 0 }))
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.complete', () => ({ text: '' }))
+  const summary = 'msgs 62k · system 28k · skills 9k · MCP 4k'
+  const shown = async () => {
+    const ui = await $.ui.mount(BAND)
+    const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+    await ui.unmount()
+    return text
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(await shown()).toContain(summary)
+
+  for (const size of [100_000, 120_000, 140_000]) {
+    tokens = size
+    await $.turn.complete({ turnId: 't', reason: 'answer', answer: '' } as never)
+  }
+  const later = await shown()
+  expect(later).not.toContain(summary)
+  expect(later).toContain('turns to compact')
+})

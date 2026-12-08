@@ -18,6 +18,7 @@ A minimal band above the Claude Code prompt:
 
 The second row shows only what applies:
 
+- **msgs · system · skills · MCP** what takes up the context, until there is a turn estimate to show in its place
 - **turns to compact** an estimate from the context's growth over the last turns (needs three; yellow from 8, red from 3)
 - **5h limit out in** shown when the window's average pace would spend the 5-hour limit before it resets
 - **+/- in files** uncommitted lines and files (untracked files count as files, not as lines)

@@ -1,1 +1,1 @@
-{ "name": "statusbar", "version": "0.5.0", "description": "Band above the prompt with current directory, git branch, model, context window, prompt-cache countdown and subscription limits", "types": "./types/index.d.ts" }
+{ "name": "statusbar", "version": "0.5.1", "description": "Band above the prompt with current directory, git branch, model, context window, prompt-cache countdown and subscription limits", "types": "./types/index.d.ts" }
